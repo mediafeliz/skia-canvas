@@ -5,6 +5,7 @@ use skia_safe::{
   Canvas as SkCanvas, Paint, Path, PathOp, Image, Contains,
   Rect, IRect, Point, Size, Color, Color4f, ColorSpace, PathFillType,
   PaintStyle, BlendMode, ClipOp, PictureRecorder, Picture,
+  FilterMode, MipmapMode, SamplingOptions, surfaces,
   images, image_filters, dash_path_effect, path_1d_path_effect,
   matrix::{ Matrix, TypeMask },
   textlayout::{ParagraphStyle, TextStyle, StrutStyle},
@@ -19,7 +20,7 @@ pub mod page;
 use crate::utils::*;
 use crate::font_library::FontLibrary;
 use crate::typography::{Typesetter, FontSpec, Baseline, Spacing, DecorationStyle};
-use crate::filter::{Filter, ImageFilter, FilterQuality};
+use crate::filter::{Filter, ImageFilter, FilterQuality, SamplerMode};
 use crate::gradient::{CanvasGradient, BoxedCanvasGradient};
 use crate::pattern::{CanvasPattern, BoxedCanvasPattern};
 use crate::texture::{CanvasTexture, BoxedCanvasTexture};
@@ -107,7 +108,7 @@ impl Default for State {
 
       global_alpha: 1.0,
       global_composite_operation: BlendMode::SrcOver,
-      image_filter: ImageFilter{ smoothing:true, quality:FilterQuality::Low },
+      image_filter: ImageFilter{ smoothing:true, quality:FilterQuality::Low, sampler:SamplerMode::Auto },
       filter: Filter::default(),
 
       shadow_blur: 0.0,
@@ -503,11 +504,92 @@ impl Context2D{
   }
 
   pub fn draw_image(&mut self, image:&Image, src_rect:&Rect, dst_rect:&Rect){
+    let scale_x = dst_rect.width() / src_rect.width();
+    let scale_y = dst_rect.height() / src_rect.height();
+    let min_scale = scale_x.abs().min(scale_y.abs());
+
+    // For extreme downscales (>4:1) with smoothing enabled, use progressive resize.
+    // Cubic is a 4-tap filter — at 21:1 it only covers 0.9% of source pixels.
+    // Progressive halving ensures each step is ≤2:1, eliminating aliasing.
+    let use_progressive = min_scale < 0.25
+      && self.state.image_filter.smoothing
+      && !matches!(self.state.image_filter.quality, FilterQuality::None);
+
+    if use_progressive {
+      if let Some(prescaled) = Self::prescale_image(image, src_rect, dst_rect) {
+        let paint = self.paint_for_image();
+        let prescaled_src = Rect::from_wh(prescaled.width() as f32, prescaled.height() as f32);
+        self.render_to_canvas(&paint, |canvas, paint| {
+          // Final pass: gentle ~2:1 with Mitchell cubic for sharpness
+          let sampling = self.state.image_filter.sampling_for_scale(
+            dst_rect.width() / prescaled_src.width(),
+            dst_rect.height() / prescaled_src.height()
+          );
+          canvas.draw_image_rect_with_sampling_options(
+            &prescaled, Some((&prescaled_src, Strict)), dst_rect, sampling, paint
+          );
+        });
+        return;
+      }
+      // fallthrough: prescale failed, use single-pass
+    }
+
+    // Normal single-pass path
     let paint = self.paint_for_image();
     self.render_to_canvas(&paint, |canvas, paint| {
-      let sampling = self.state.image_filter.sampling();
+      let sampling = self.state.image_filter.sampling_for_scale(scale_x, scale_y);
       canvas.draw_image_rect_with_sampling_options(image, Some((src_rect, Strict)), dst_rect, sampling, paint);
     });
+  }
+
+  /// Progressively halve an image region until it is within 2× of the destination size.
+  /// Each halving step uses trilinear filtering (Linear + MipmapMode::Linear),
+  /// which properly integrates all source pixels at each level.
+  fn prescale_image(image: &Image, src_rect: &Rect, dst_rect: &Rect) -> Option<Image> {
+    let dst_w = dst_rect.width().max(1.0);
+    let dst_h = dst_rect.height().max(1.0);
+
+    // Target: 2× destination so the final cubic pass is a gentle 2:1
+    let target_w = (dst_w * 2.0).ceil() as i32;
+    let target_h = (dst_h * 2.0).ceil() as i32;
+
+    let mut cur_w = src_rect.width() as i32;
+    let mut cur_h = src_rect.height() as i32;
+
+    // Step 0: crop to src_rect and produce the first intermediate image
+    let trilinear = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
+    let clean_paint = Paint::default();
+
+    // First pass: draw src_rect region into a surface sized to min(src, first_half)
+    let first_w = std::cmp::max(cur_w / 2, target_w);
+    let first_h = std::cmp::max(cur_h / 2, target_h);
+
+    let mut surface = surfaces::raster_n32_premul((first_w, first_h))?;
+    let inter_dst = Rect::from_wh(first_w as f32, first_h as f32);
+    surface.canvas().draw_image_rect_with_sampling_options(
+      image, Some((src_rect, Strict)), &inter_dst, trilinear, &clean_paint
+    );
+    let mut current = surface.image_snapshot();
+    cur_w = first_w;
+    cur_h = first_h;
+
+    // Subsequent passes: halve until within 2× of target
+    while cur_w > target_w * 2 || cur_h > target_h * 2 {
+      let next_w = std::cmp::max(cur_w / 2, target_w);
+      let next_h = std::cmp::max(cur_h / 2, target_h);
+
+      let mut step_surface = surfaces::raster_n32_premul((next_w, next_h))?;
+      let step_src = Rect::from_wh(cur_w as f32, cur_h as f32);
+      let step_dst = Rect::from_wh(next_w as f32, next_h as f32);
+      step_surface.canvas().draw_image_rect_with_sampling_options(
+        &current, Some((&step_src, Strict)), &step_dst, trilinear, &clean_paint
+      );
+      current = step_surface.image_snapshot();
+      cur_w = next_w;
+      cur_h = next_h;
+    }
+
+    Some(current)
   }
 
   pub fn get_page(&self) -> Page {

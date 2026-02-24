@@ -4,8 +4,8 @@
 #![allow(dead_code)]
 use std::fmt;
 use skia_safe::{Paint, Matrix, Point, Color, MaskFilter, ImageFilter as SkImageFilter,
-                BlurStyle, FilterMode, MipmapMode, SamplingOptions, TileMode, ColorSpace,
-                image_filters, color_filters, table_color_filter};
+                BlurStyle, FilterMode, MipmapMode, SamplingOptions, CubicResampler,
+                TileMode, ColorSpace, image_filters, color_filters, table_color_filter};
 
 use crate::utils::*;
 
@@ -198,26 +198,119 @@ impl Filter {
   }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub enum FilterQuality{
   None, Low, Medium, High
 }
 
-#[derive(Copy, Clone)]
+/// Explicit resampling kernel — overrides quality-based selection when not Auto
+#[derive(Copy, Clone, Debug)]
+pub enum SamplerMode{
+  Auto,       // scale-aware: picks best kernel for the operation
+  Mitchell,   // cubic B=1/3 C=1/3 — balanced sharpness, ideal for downscale
+  CatmullRom, // cubic B=0   C=1/2 — sharper, ideal for upscale / photo
+  Linear,     // bilinear + linear mipmap
+  Nearest,    // pixel-perfect, no interpolation
+}
+
+#[derive(Copy, Clone, Debug)]
 pub struct ImageFilter {
   pub smoothing: bool,
-  pub quality: FilterQuality
+  pub quality: FilterQuality,
+  pub sampler: SamplerMode,
 }
 
 impl ImageFilter {
+  /// Basic sampling — uses quality setting only (backward-compatible path).
+  /// Called by CanvasPattern::shader() where scale ratio is not available.
   pub fn sampling(&self) -> SamplingOptions {
+    // if an explicit sampler is set, honor it regardless of quality
+    if let Some(opts) = self.sampler_override() {
+      return opts;
+    }
+
     let quality = if self.smoothing { self.quality } else { FilterQuality::None };
     match quality {
       FilterQuality::None   => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
       FilterQuality::Low    => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Nearest),
       FilterQuality::Medium => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear),
-      FilterQuality::High   => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear)
+      FilterQuality::High   => SamplingOptions::from(CubicResampler::mitchell()),
     }
   }
 
+  /// Scale-aware sampling — picks optimal strategy based on the actual scale ratio.
+  /// scale < 1.0 = downscaling, scale > 1.0 = upscaling
+  pub fn sampling_for_scale(&self, scale_x: f32, scale_y: f32) -> SamplingOptions {
+    // explicit sampler always wins
+    if let Some(opts) = self.sampler_override() {
+      return opts;
+    }
+
+    if !self.smoothing {
+      return SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+    }
+
+    let min_scale = scale_x.abs().min(scale_y.abs());
+
+    match self.quality {
+      FilterQuality::None => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
+
+      FilterQuality::Low => SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest),
+
+      FilterQuality::Medium => {
+        if min_scale < 0.5 {
+          // heavy downscale: mipmap with linear interpolation
+          SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+        } else {
+          SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest)
+        }
+      },
+
+      FilterQuality::High => {
+        if min_scale < 0.5 {
+          // heavy downscale (>2x reduction): Mitchell cubic avoids aliasing
+          SamplingOptions::from(CubicResampler::mitchell())
+        } else if min_scale <= 1.05 {
+          // moderate downscale or ~1:1: linear + mipmap is sufficient
+          SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+        } else {
+          // upscale: Catmull-Rom is sharper, better for enlargement
+          SamplingOptions::from(CubicResampler::catmull_rom())
+        }
+      }
+    }
+  }
+
+  /// If an explicit SamplerMode is set (not Auto), return the corresponding options
+  fn sampler_override(&self) -> Option<SamplingOptions> {
+    match self.sampler {
+      SamplerMode::Auto       => None,
+      SamplerMode::Mitchell   => Some(SamplingOptions::from(CubicResampler::mitchell())),
+      SamplerMode::CatmullRom => Some(SamplingOptions::from(CubicResampler::catmull_rom())),
+      SamplerMode::Linear     => Some(SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear)),
+      SamplerMode::Nearest    => Some(SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)),
+    }
+  }
+}
+
+pub fn to_sampler_mode(mode_name: &str) -> Option<SamplerMode> {
+  let mode = match mode_name.to_lowercase().as_str() {
+    "auto"       => SamplerMode::Auto,
+    "mitchell"   => SamplerMode::Mitchell,
+    "catmull-rom" | "catmullrom" => SamplerMode::CatmullRom,
+    "linear"     => SamplerMode::Linear,
+    "nearest"    => SamplerMode::Nearest,
+    _ => return None
+  };
+  Some(mode)
+}
+
+pub fn from_sampler_mode(mode: SamplerMode) -> String {
+  match mode {
+    SamplerMode::Auto       => "auto",
+    SamplerMode::Mitchell   => "mitchell",
+    SamplerMode::CatmullRom => "catmull-rom",
+    SamplerMode::Linear     => "linear",
+    SamplerMode::Nearest    => "nearest",
+  }.to_string()
 }

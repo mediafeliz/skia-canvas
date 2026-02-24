@@ -11,7 +11,7 @@ use super::{Context2D, BoxedContext2D, Dye, page::ExportOptions};
 use crate::canvas::BoxedCanvas;
 use crate::path::Path2D;
 use crate::image::{BoxedImage, Content};
-use crate::filter::Filter;
+use crate::filter::{Filter, to_sampler_mode, from_sampler_mode};
 use crate::typography::{
   font_arg, decoration_arg, font_features, from_width, to_width,
   from_text_align, to_text_align, from_text_baseline, to_text_baseline,
@@ -891,6 +891,24 @@ pub fn set_imageSmoothingQuality(mut cx: FunctionContext) -> JsResult<JsUndefine
 
   if let Some(mode) = to_filter_quality(&name){
     this.state.image_filter.quality = mode;
+  }
+  Ok(cx.undefined())
+}
+
+pub fn get_imageSamplingMode(mut cx: FunctionContext) -> JsResult<JsString> {
+  let this = cx.argument::<BoxedContext2D>(0)?;
+  let this = this.borrow_mut();
+  let mode = from_sampler_mode(this.state.image_filter.sampler);
+  Ok(cx.string(mode))
+}
+
+pub fn set_imageSamplingMode(mut cx: FunctionContext) -> JsResult<JsUndefined> {
+  let this = cx.argument::<BoxedContext2D>(0)?;
+  let mut this = this.borrow_mut();
+  let name = string_arg(&mut cx, 1, "imageSamplingMode")?;
+
+  if let Some(mode) = to_sampler_mode(&name){
+    this.state.image_filter.sampler = mode;
   }
   Ok(cx.undefined())
 }

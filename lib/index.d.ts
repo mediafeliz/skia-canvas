@@ -565,11 +565,22 @@ interface CanvasImageData {
   putImageData(imagedata: ImageData, dx: number, dy: number, dirtyX: number, dirtyY: number, dirtyWidth: number, dirtyHeight: number): void;
 }
 
+type ImageSamplingMode = "auto" | "mitchell" | "catmull-rom" | "linear" | "nearest";
+
 interface CanvasImageSmoothing {
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D/imageSmoothingEnabled) */
   imageSmoothingEnabled: boolean;
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D/imageSmoothingQuality) */
   imageSmoothingQuality: ImageSmoothingQuality;
+  /**
+   * Explicit resampling kernel override (skia-canvas extension).
+   * - `"auto"` — scale-aware: picks best kernel per operation (default)
+   * - `"mitchell"` — cubic B=1/3 C=1/3, balanced sharpness, ideal for downscale
+   * - `"catmull-rom"` — cubic B=0 C=1/2, sharper, ideal for upscale / photo
+   * - `"linear"` — bilinear + linear mipmap
+   * - `"nearest"` — pixel-perfect, no interpolation
+   */
+  imageSamplingMode: ImageSamplingMode;
 }
 
 

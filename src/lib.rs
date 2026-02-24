@@ -194,6 +194,8 @@ fn main(mut cx: ModuleContext) -> NeonResult<()> {
   cx.export_function("CanvasRenderingContext2D_set_imageSmoothingEnabled", ctx::set_imageSmoothingEnabled)?;
   cx.export_function("CanvasRenderingContext2D_get_imageSmoothingQuality", ctx::get_imageSmoothingQuality)?;
   cx.export_function("CanvasRenderingContext2D_set_imageSmoothingQuality", ctx::set_imageSmoothingQuality)?;
+  cx.export_function("CanvasRenderingContext2D_get_imageSamplingMode", ctx::get_imageSamplingMode)?;
+  cx.export_function("CanvasRenderingContext2D_set_imageSamplingMode", ctx::set_imageSamplingMode)?;
 
   // typography
   cx.export_function("CanvasRenderingContext2D_fillText", ctx::fillText)?;
